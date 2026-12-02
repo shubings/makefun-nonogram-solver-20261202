@@ -2175,19 +2175,19 @@ puzzles.sort((a, b) => a.puzzle.width * a.puzzle.height - b.puzzle.width * b.puz
 // (mediums need relatively more than their area share); the big puzzles
 // then split what is left with concentrated weights, smallest first, so
 // an easier big puzzle gets a real chance and unused budget rolls over.
-const weightOf = (area: number): number => Math.pow(area, 0.7);
 const bigWeights = [0.4, 0.3, 0.18, 0.12];
-let weightLeft = puzzles
-  .filter((p) => p.puzzle.width * p.puzzle.height <= 2500)
-  .reduce((s, p) => s + weightOf(p.puzzle.width * p.puzzle.height), 0);
+const mediumWeights = [0.55, 0.45];
+let mediumIndex = 0;
 let bigIndex = 0;
 for (const { id, puzzle } of puzzles) {
   const area = puzzle.width * puzzle.height;
   let share: number;
-  if (area <= 2500) {
-    const weight = weightOf(area);
-    share = weightLeft > 0 ? (TOTAL_WORK_BUDGET - workUsed) * (weight / weightLeft) * 0.3 : 0;
-    weightLeft -= weight;
+  if (area <= 900) {
+    share = 10_000_000;
+  } else if (area <= 2500) {
+    const wSum = mediumWeights.slice(mediumIndex).reduce((a, b) => a + b, 0);
+    share = wSum > 0 ? (TOTAL_WORK_BUDGET - workUsed) * 0.35 * ((mediumWeights[mediumIndex] ?? 0.45) / wSum) : 0;
+    mediumIndex++;
   } else {
     const wSum = bigWeights.slice(bigIndex).reduce((a, b) => a + b, 0);
     share = wSum > 0 ? (TOTAL_WORK_BUDGET - workUsed) * ((bigWeights[bigIndex] ?? 0.1) / wSum) : 0;
