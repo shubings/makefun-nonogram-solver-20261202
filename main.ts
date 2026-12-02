@@ -29,7 +29,8 @@ const EMPTY = 2;
 // Work accounting: one unit is roughly one DP state-step. Calibrated so the
 // whole set finishes far inside the 60 s wall on a slow sandbox CPU.
 let workUsed = 0;
-const TOTAL_WORK_BUDGET = 550_000_000;
+const TOTAL_WORK_BUDGET = 800_000_000;
+const DEBUG = false;
 
 interface Puzzle {
   width: number;
@@ -425,6 +426,132 @@ function lineShares(cells: Int8Array, auto: Automaton, filledShare: Float64Array
     }
     filledShare[i] = total > 0 ? Math.min(1, filledPaths / total) : 0;
   }
+}
+
+// Fill bitsF/bitsB with forward/backward reachable-state sets for a line.
+// Returns false when the line is infeasible.
+function computeFB(cells: Int8Array, auto: Automaton): boolean {
+  const n = cells.length;
+  if (bitsF.length < (n + 1) * 3) {
+    bitsF = new Uint32Array((n + 1) * 3);
+    bitsB = new Uint32Array((n + 1) * 3);
+  }
+  const F = bitsF;
+  const B = bitsB;
+  F.fill(0, 0, (n + 1) * 3);
+  B.fill(0, 0, (n + 1) * 3);
+  F[0] = 1;
+  const fs = auto.fillSrc;
+  const es = auto.emptySelf;
+  const cp = auto.complete;
+  for (let i = 0; i < n; i++) {
+    const c = cells[i]!;
+    const b = i * 3;
+    const nx = (i + 1) * 3;
+    const c0 = F[b]!;
+    const c1 = F[b + 1]!;
+    const c2 = F[b + 2]!;
+    let n0 = 0;
+    let n1 = 0;
+    let n2 = 0;
+    if (c !== EMPTY) {
+      const a0 = c0 & fs[0]!;
+      const a1 = c1 & fs[1]!;
+      const a2 = c2 & fs[2]!;
+      n0 |= a0 << 1;
+      n1 |= (a1 << 1) | (a0 >>> 31);
+      n2 |= (a2 << 1) | (a1 >>> 31);
+    }
+    if (c !== FILLED) {
+      n0 |= c0 & es[0]!;
+      n1 |= c1 & es[1]!;
+      n2 |= c2 & es[2]!;
+      const a0 = c0 & cp[0]!;
+      const a1 = c1 & cp[1]!;
+      const a2 = c2 & cp[2]!;
+      n0 |= a0 << 1;
+      n1 |= (a1 << 1) | (a0 >>> 31);
+      n2 |= (a2 << 1) | (a1 >>> 31);
+    }
+    F[nx] = n0;
+    F[nx + 1] = n1;
+    F[nx + 2] = n2;
+    if ((n0 | n1 | n2) === 0) return false;
+  }
+  const am = auto.acceptMask;
+  B[n * 3] = F[n * 3]! & am[0]!;
+  B[n * 3 + 1] = F[n * 3 + 1]! & am[1]!;
+  B[n * 3 + 2] = F[n * 3 + 2]! & am[2]!;
+  if ((B[n * 3]! | B[n * 3 + 1]! | B[n * 3 + 2]!) === 0) return false;
+  for (let i = n - 1; i >= 0; i--) {
+    const c = cells[i]!;
+    const b = i * 3;
+    const nx = (i + 1) * 3;
+    const b0 = B[nx]!;
+    const b1 = B[nx + 1]!;
+    const b2 = B[nx + 2]!;
+    const r0 = (b0 >>> 1) | (b1 << 31);
+    const r1 = (b1 >>> 1) | (b2 << 31);
+    const r2 = b2 >>> 1;
+    let p0 = 0;
+    let p1 = 0;
+    let p2 = 0;
+    if (c !== EMPTY) {
+      p0 |= r0 & fs[0]!;
+      p1 |= r1 & fs[1]!;
+      p2 |= r2 & fs[2]!;
+    }
+    if (c !== FILLED) {
+      p0 |= (b0 & es[0]!) | (r0 & cp[0]!);
+      p1 |= (b1 & es[1]!) | (r1 & cp[1]!);
+      p2 |= (b2 & es[2]!) | (r2 & cp[2]!);
+    }
+    B[b] = F[b]! & p0;
+    B[b + 1] = F[b + 1]! & p1;
+    B[b + 2] = F[b + 2]! & p2;
+  }
+  return true;
+}
+
+// Completion count of a line (capped), via numeric DP over the F/B sets.
+function lineCompletions(cells: Int8Array, auto: Automaton): number {
+  const n = cells.length;
+  workUsed += n * 8;
+  if (!computeFB(cells, auto)) return 0;
+  const F = bitsF;
+  const B = bitsB;
+  const S = auto.states;
+  ensureScratch((n + 1) * S);
+  const CF = scratchCF;
+  CF.fill(0, 0, (n + 1) * S);
+  CF[0] = 1;
+  const inB = (pos: number, s: number): boolean => (B[pos * 3 + (s >> 5)]! & (1 << (s & 31))) !== 0;
+  for (let i = 0; i < n; i++) {
+    const c = cells[i]!;
+    const base = i * S;
+    const next = (i + 1) * S;
+    for (let wi = 0; wi < 3; wi++) {
+      let word = F[i * 3 + wi]!;
+      while (word !== 0) {
+        const bit = word & -word;
+        const s = wi * 32 + (31 - Math.clz32(bit));
+        word ^= bit;
+        const cnt = CF[base + s]!;
+        if (cnt === 0) continue;
+        if (c !== EMPTY) {
+          const ns = auto.transF[s]!;
+          if (ns >= 0 && inB(i + 1, ns)) CF[next + ns] = Math.min(COUNT_CAP, CF[next + ns]! + cnt);
+        }
+        if (c !== FILLED) {
+          const ns = auto.transE[s]!;
+          if (ns >= 0 && inB(i + 1, ns)) CF[next + ns] = Math.min(COUNT_CAP, CF[next + ns]! + cnt);
+        }
+      }
+    }
+  }
+  let total = 0;
+  for (let s = 0; s < S; s++) if (auto.accept[s]) total = Math.min(COUNT_CAP, total + CF[n * S + s]!);
+  return total;
 }
 
 // ---------------------------------------------------------------------------
@@ -1344,10 +1471,55 @@ class Solver {
     return top;
   }
 
+  // Restart-time inprocessing: probe unknown cells of low-completion
+  // lines at level 0; a conflicting probe is learned from immediately,
+  // which asserts the opposite value at level 0.
+  private probeInprocess(budget: number): void {
+    let probes = 0;
+    for (let round = 0; round < 2; round++) {
+      const candidates: number[] = [];
+      for (let y = 0; y < this.h; y++) {
+        if (lineCompletions(this.readRow(y), this.rowAuto[y]!) > 128) continue;
+        for (let x = 0; x < this.w; x++) {
+          const v = y * this.w + x;
+          if (this.val[v] === UNKNOWN) candidates.push(v);
+        }
+      }
+      for (let x = 0; x < this.w; x++) {
+        if (lineCompletions(this.readCol(x), this.colAuto[x]!) > 128) continue;
+        for (let y = 0; y < this.h; y++) {
+          const v = y * this.w + x;
+          if (this.val[v] === UNKNOWN && !candidates.includes(v)) candidates.push(v);
+        }
+      }
+      if (candidates.length === 0) return;
+      let learned = false;
+      for (const v of candidates) {
+        if (this.val[v] !== UNKNOWN) continue;
+        if (probes >= 400 || workUsed > budget) return;
+        probes++;
+        for (const value of [FILLED, EMPTY]) {
+          this.trailLim.push(this.trail.length);
+          this.assign(v, value, -1, -1);
+          const conflict = this.propagate();
+          if (conflict) {
+            this.handleConflict(conflict);
+            learned = true;
+            break;
+          }
+          this.unassignTo(0);
+        }
+        if (learned) break;
+      }
+      if (!learned) return;
+    }
+  }
+
   // Handle a propagation conflict: analyze, learn, backjump, assert.
   private handleConflict(conflict: { clause: number } | { line: number }): void {
     this.conflicts++;
     workUsed += 300;
+    if (DEBUG && this.conflicts % 20000 === 0) console.error(`  conflicts=${this.conflicts} decisions=${this.decisions} level0=${this.trailLim.length > 0 ? this.trailLim[0] : this.trail.length} work=${workUsed}`);
     const conflictLits = 'clause' in conflict ? [...this.clauses[conflict.clause]!.lits] : this.lineConflictClause(conflict.line);
     if ('clause' in conflict) this.clauses[conflict.clause]!.activity += 1;
     const { learnt, backLevel } = this.analyze(conflictLits);
@@ -1366,7 +1538,7 @@ class Solver {
   // more-implying value. Returns 'learned', a decision, or null on budget.
   private lookahead(budget: number): 'learned' | { v: number; value: number } | null {
     const level = this.decisionLevel();
-    const K = 5;
+    const K = 8;
     const laDepth = 20;
     if (K <= 0 || level > laDepth) {
       const v = this.pickBranchVar();
@@ -1803,11 +1975,16 @@ class Solver {
     const shouldRestart = (): boolean => {
       return this.conflicts - conflictsAtRestart >= restartBase * this.luby(restartIndex);
     };
+    let lastProbeConflicts = 0;
     const doRestart = (): void => {
       restartIndex++;
       conflictsAtRestart = this.conflicts;
       this.unassignTo(0);
       this.reduceClauses();
+      if (this.conflicts - lastProbeConflicts >= 3000) {
+        lastProbeConflicts = this.conflicts;
+        this.probeInprocess(budget);
+      }
     };
     for (;;) {
       if (workUsed > budget) return null;
@@ -1894,16 +2071,29 @@ const puzzles = ids.map((id) => ({
 }));
 puzzles.sort((a, b) => a.puzzle.width * a.puzzle.height - b.puzzle.width * b.puzzle.height || (a.id < b.id ? -1 : 1));
 
-// Sublinear area weights: medium puzzles need relatively more than their
-// area share, big ones less; unused budget rolls over to later puzzles.
+// Budget allocation: small and medium puzzles get sublinear area shares
+// (mediums need relatively more than their area share); the big puzzles
+// then split what is left with concentrated weights, smallest first, so
+// an easier big puzzle gets a real chance and unused budget rolls over.
 const weightOf = (area: number): number => Math.pow(area, 0.7);
-let weightLeft = puzzles.reduce((s, p) => s + weightOf(p.puzzle.width * p.puzzle.height), 0);
+const bigWeights = [0.4, 0.3, 0.18, 0.12];
+let weightLeft = puzzles
+  .filter((p) => p.puzzle.width * p.puzzle.height <= 2500)
+  .reduce((s, p) => s + weightOf(p.puzzle.width * p.puzzle.height), 0);
+let bigIndex = 0;
 for (const { id, puzzle } of puzzles) {
   const area = puzzle.width * puzzle.height;
-  const weight = weightOf(area);
-  const share = weightLeft > 0 ? (TOTAL_WORK_BUDGET - workUsed) * (weight / weightLeft) : 0;
+  let share: number;
+  if (area <= 2500) {
+    const weight = weightOf(area);
+    share = weightLeft > 0 ? (TOTAL_WORK_BUDGET - workUsed) * (weight / weightLeft) * 0.3 : 0;
+    weightLeft -= weight;
+  } else {
+    const wSum = bigWeights.slice(bigIndex).reduce((a, b) => a + b, 0);
+    share = wSum > 0 ? (TOTAL_WORK_BUDGET - workUsed) * ((bigWeights[bigIndex] ?? 0.1) / wSum) : 0;
+    bigIndex++;
+  }
   const budget = workUsed + Math.max(share, 5_000_000);
-  weightLeft -= weight;
   const solver = new Solver(puzzle);
   let grid: Int8Array;
   const w0 = workUsed;
@@ -1912,6 +2102,7 @@ for (const { id, puzzle } of puzzles) {
   } catch {
     grid = new Int8Array(puzzle.width * puzzle.height).fill(EMPTY);
   }
+  if (DEBUG) console.error(`${id} work=${workUsed - w0} conflicts=${solver.conflicts} decisions=${solver.decisions}`);
   mkdirSync(join(OUT_DIR, id), { recursive: true });
   writeFileSync(join(OUT_DIR, id, 'solution.txt'), gridText(puzzle, grid));
 }
