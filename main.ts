@@ -1257,7 +1257,16 @@ class Solver {
         for (const v of subset) cells[posOf(v)] = this.val[v]!;
         return !this.solveLineCached(lineId, cells, auto).ok;
       };
-      keep = this.qxShrink(vars, infeasible, 400);
+      const keepSet = new Set(vars);
+      const ordered = [...vars].sort((a, b) => this.trailPos[b]! - this.trailPos[a]!);
+      let trials = 0;
+      for (const u of ordered) {
+        if (trials >= 32 || keepSet.size <= 2) break;
+        trials++;
+        const trial = [...keepSet].filter((a) => a !== u);
+        if (infeasible(trial)) keepSet.delete(u);
+      }
+      keep = [...keepSet];
     } else {
       const keepSet = new Set(vars);
       if (vars.length > 6) {
@@ -1309,7 +1318,16 @@ class Solver {
         cells[posOf(v)] = opp;
         return !this.solveLineCached(lineId, cells, auto).ok;
       };
-      keep = this.qxShrink(antecedents, infeasible, 400);
+      const keepSet = new Set(antecedents);
+      const ordered = [...antecedents].sort((a, b) => this.trailPos[b]! - this.trailPos[a]!);
+      let trials = 0;
+      for (const u of ordered) {
+        if (trials >= 32 || keepSet.size <= 1) break;
+        trials++;
+        const trial = [...keepSet].filter((a) => a !== u);
+        if (infeasible(trial)) keepSet.delete(u);
+      }
+      keep = [...keepSet];
     }
     const lits = [v * 2 + (this.val[v] === FILLED ? 1 : 0)];
     for (const u of keep) lits.push(u * 2 + (this.val[u] === FILLED ? 0 : 1));
@@ -1457,6 +1475,66 @@ class Solver {
     return this.heapPopMax();
   }
 
+  // Vivify one learnt clause: assume its literals' negations in order with
+  // propagation; literals implied by earlier assumptions are dropped, and a
+  // conflict shortens the clause. Replaces the clause with the stronger one.
+  private vivifyClause(cid: number): void {
+    const clause = this.clauses[cid]!;
+    const lits = [...clause.lits];
+    if (lits.length < 3 || lits.length > 48) return;
+    const l0 = lits[0]!;
+    if (this.litTrue(l0)) {
+      clause.deleted = true;
+      return;
+    }
+    workUsed += 1500;
+    this.trailLim.push(this.trail.length);
+    const kept: number[] = [l0];
+    let shortened = false;
+    for (let i = 1; i < lits.length; i++) {
+      const li = lits[i]!;
+      if (this.litTrue(li)) {
+        if (this.levelOf[li >> 1] === 0) {
+          this.unassignTo(0);
+          clause.deleted = true;
+          return;
+        }
+        shortened = true;
+        continue;
+      }
+      if (this.litFalse(li)) {
+        shortened = true;
+        continue;
+      }
+      this.assign(li >> 1, li & 1 ? EMPTY : FILLED, -1, -1);
+      const conflict = this.propagate();
+      kept.push(li);
+      if (conflict) {
+        shortened = true;
+        break;
+      }
+    }
+    this.unassignTo(0);
+    if (!shortened || kept.length >= lits.length) return;
+    clause.deleted = true;
+    if (kept.length === 1) {
+      this.assign(kept[0]! >> 1, kept[0]! & 1 ? FILLED : EMPTY, -2, this.addClause(kept));
+    } else {
+      this.addClause(kept);
+    }
+  }
+
+  private vivifyBatch(): void {
+    let done = 0;
+    for (let cid = this.clauses.length - 1; cid >= 0 && done < 40; cid--) {
+      const c = this.clauses[cid]!;
+      if (c.deleted || c.lbd > 12 || c.lits.length < 3 || c.lits.length > 48) continue;
+      this.vivifyClause(cid);
+      done++;
+      if (this.propagate()) return;
+    }
+  }
+
   private topCandidates(k: number): number[] {
     const top: number[] = [];
     for (let v = 0; v < this.nVars; v++) {
@@ -1479,14 +1557,14 @@ class Solver {
     for (let round = 0; round < 2; round++) {
       const candidates: number[] = [];
       for (let y = 0; y < this.h; y++) {
-        if (lineCompletions(this.readRow(y), this.rowAuto[y]!) > 128) continue;
+        if (lineCompletions(this.readRow(y), this.rowAuto[y]!) > 256) continue;
         for (let x = 0; x < this.w; x++) {
           const v = y * this.w + x;
           if (this.val[v] === UNKNOWN) candidates.push(v);
         }
       }
       for (let x = 0; x < this.w; x++) {
-        if (lineCompletions(this.readCol(x), this.colAuto[x]!) > 128) continue;
+        if (lineCompletions(this.readCol(x), this.colAuto[x]!) > 256) continue;
         for (let y = 0; y < this.h; y++) {
           const v = y * this.w + x;
           if (this.val[v] === UNKNOWN && !candidates.includes(v)) candidates.push(v);
@@ -1496,7 +1574,7 @@ class Solver {
       let learned = false;
       for (const v of candidates) {
         if (this.val[v] !== UNKNOWN) continue;
-        if (probes >= 400 || workUsed > budget) return;
+        if (probes >= 800 || workUsed > budget) return;
         probes++;
         for (const value of [FILLED, EMPTY]) {
           this.trailLim.push(this.trail.length);
@@ -1519,7 +1597,7 @@ class Solver {
   private handleConflict(conflict: { clause: number } | { line: number }): void {
     this.conflicts++;
     workUsed += 300;
-    if (DEBUG && this.conflicts % 20000 === 0) console.error(`  conflicts=${this.conflicts} decisions=${this.decisions} level0=${this.trailLim.length > 0 ? this.trailLim[0] : this.trail.length} work=${workUsed}`);
+    if (DEBUG && this.conflicts % 2000 === 0) console.error(`  conflicts=${this.conflicts} decisions=${this.decisions} level0=${this.trailLim.length > 0 ? this.trailLim[0] : this.trail.length} work=${workUsed}`);
     const conflictLits = 'clause' in conflict ? [...this.clauses[conflict.clause]!.lits] : this.lineConflictClause(conflict.line);
     if ('clause' in conflict) this.clauses[conflict.clause]!.activity += 1;
     const { learnt, backLevel } = this.analyze(conflictLits);
@@ -1976,14 +2054,36 @@ class Solver {
       return this.conflicts - conflictsAtRestart >= restartBase * this.luby(restartIndex);
     };
     let lastProbeConflicts = 0;
+    let lastVivifyConflicts = 0;
     const doRestart = (): void => {
       restartIndex++;
       conflictsAtRestart = this.conflicts;
       this.unassignTo(0);
       this.reduceClauses();
-      if (this.conflicts - lastProbeConflicts >= 3000) {
+      // Seeded phase diversification: flip a few target phases so later
+      // dives explore nearby assignments instead of repeating one dive.
+      if (restartIndex % 3 === 0) {
+        let rs = (Math.imul(restartIndex + 1, 2654435761) ^ Math.imul(this.w, 2246822519) ^ Math.imul(this.h, 3266489917)) >>> 0 || 1;
+        const rng = (): number => {
+          rs = (rs + 0x6d2b79f5) >>> 0;
+          let t = rs;
+          t = Math.imul(t ^ (t >>> 15), t | 1);
+          t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+        for (let v = 0; v < this.nVars; v++) {
+          if (this.targetPhase[v] !== UNKNOWN && rng() < 0.08) {
+            this.targetPhase[v] = this.targetPhase[v] === FILLED ? EMPTY : FILLED;
+          }
+        }
+      }
+      if (this.conflicts - lastProbeConflicts >= 1500) {
         lastProbeConflicts = this.conflicts;
         this.probeInprocess(budget);
+      }
+      if (this.conflicts - lastVivifyConflicts >= 3000) {
+        lastVivifyConflicts = this.conflicts;
+        this.vivifyBatch();
       }
     };
     for (;;) {
