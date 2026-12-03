@@ -2047,7 +2047,7 @@ class Solver {
       const hint = this.localSearch2(lsBudget);
       if (hint.energy === 0) return hint.grid;
     }
-    const restartBase = 100;
+    const restartBase = 300;
     let conflictsAtRestart = 0;
     let restartIndex = 1;
     const shouldRestart = (): boolean => {
